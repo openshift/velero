@@ -1339,7 +1339,7 @@ func TestCreateVolumeGroupSnapshot(t *testing.T) {
 	}
 
 	log := logrus.New()
-	crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t)
+	crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, testBackup)
 	action := &pvcBackupItemAction{
 		log:      log,
 		crClient: crClient,
@@ -1689,87 +1689,6 @@ func TestPatchVGSCDeletionPolicy(t *testing.T) {
 			updated, err := csi.GetVGSC(t.Context(), crClient, "test-vgsc")
 			require.NoError(t, err)
 			require.Equal(t, tt.expectedPolicy, updated.Spec.DeletionPolicy)
-		})
-	}
-}
-
-func TestDeleteVGSAndVGSC(t *testing.T) {
-	makeVGS := func(name, namespace string, boundVGSCName *string) *volumegroupsnapshotv1beta2.VolumeGroupSnapshot {
-		return &volumegroupsnapshotv1beta2.VolumeGroupSnapshot{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: namespace,
-			},
-			Status: &volumegroupsnapshotv1beta2.VolumeGroupSnapshotStatus{
-				BoundVolumeGroupSnapshotContentName: boundVGSCName,
-			},
-		}
-	}
-
-	makeVGSC := func(name string) *volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent {
-		return &volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name,
-			},
-		}
-	}
-
-	tests := []struct {
-		name             string
-		vgs              *volumegroupsnapshotv1beta2.VolumeGroupSnapshot
-		existingVGSC     *volumegroupsnapshotv1beta2.VolumeGroupSnapshotContent
-		expectVGSCDelete bool
-		expectVGSDelete  bool
-	}{
-		{
-			name:             "deletes both VGSC and VGS",
-			vgs:              makeVGS("test-vgs", "ns", ptr.To("test-vgsc")),
-			existingVGSC:     makeVGSC("test-vgsc"),
-			expectVGSCDelete: true,
-			expectVGSDelete:  true,
-		},
-		{
-			name:             "VGSC not found, still deletes VGS",
-			vgs:              makeVGS("test-vgs", "ns", ptr.To("missing-vgsc")),
-			existingVGSC:     nil,
-			expectVGSCDelete: false,
-			expectVGSDelete:  true,
-		},
-		{
-			name:             "no BoundVGSCName set, only deletes VGS",
-			vgs:              makeVGS("test-vgs", "ns", nil),
-			existingVGSC:     nil,
-			expectVGSCDelete: false,
-			expectVGSDelete:  true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var objs []runtime.Object
-			objs = append(objs, tt.vgs)
-			if tt.existingVGSC != nil {
-				objs = append(objs, tt.existingVGSC)
-			}
-
-			crClient := velerotest.NewFakeControllerRuntimeClientWithVGS(t, objs...)
-			action := &pvcBackupItemAction{
-				log:      velerotest.NewLogger(),
-				crClient: crClient,
-			}
-
-			err := action.deleteVGSAndVGSC(t.Context(), tt.vgs)
-			require.NoError(t, err)
-
-			// Check VGSC is deleted
-			if tt.expectVGSCDelete {
-				_, err = csi.GetVGSC(t.Context(), crClient, "test-vgsc")
-				assert.True(t, apierrors.IsNotFound(err), "expected VGSC to be deleted")
-			}
-
-			// Check VGS is deleted
-			_, err = csi.GetVGS(t.Context(), crClient, "ns", "test-vgs")
-			assert.True(t, apierrors.IsNotFound(err), "expected VGS to be deleted")
 		})
 	}
 }

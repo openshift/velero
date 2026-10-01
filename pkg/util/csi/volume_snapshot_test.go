@@ -1594,7 +1594,7 @@ func TestDeleteVolumeSnapshots(t *testing.T) {
 			)
 			logger := logging.DefaultLogger(logrus.DebugLevel, logging.FormatText)
 
-			DeleteReadyVolumeSnapshot(tc.vs, client, logger)
+			DeleteReadyVolumeSnapshot(t.Context(), tc.vs, client, logger)
 
 			vsList := new(snapshotv1api.VolumeSnapshotList)
 			err := client.List(
@@ -2197,7 +2197,7 @@ func TestCleanupVolumeSnapshot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeClient := velerotest.NewFakeControllerRuntimeClient(t, tc.objs...)
 
-			CleanupVolumeSnapshot(tc.volSnap, fakeClient, velerotest.NewLogger())
+			CleanupVolumeSnapshot(t.Context(), tc.volSnap, fakeClient, velerotest.NewLogger())
 
 			actual := new(snapshotv1api.VolumeSnapshot)
 			err := fakeClient.Get(

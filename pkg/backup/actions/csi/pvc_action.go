@@ -356,7 +356,7 @@ func (p *pvcBackupItemAction) Execute(
 	if err != nil {
 		p.log.Errorf("Failed to wait for VolumeSnapshot %s/%s to become ReadyToUse within timeout %v: %s",
 			vs.Namespace, vs.Name, backup.Spec.CSISnapshotTimeout.Duration, err.Error())
-		csi.CleanupVolumeSnapshot(vs, p.crClient, p.log)
+		csi.CleanupVolumeSnapshot(ctx, vs, p.crClient, p.log)
 		return nil, nil, "", nil, errors.WithStack(err)
 	}
 
@@ -954,6 +954,19 @@ func (p *pvcBackupItemAction) createVolumeGroupSnapshot(
 	pvc corev1api.PersistentVolumeClaim,
 	vgsLabelKey, vgsLabelValue, vgsClassName string,
 ) (*volumegroupsnapshotv1beta2.VolumeGroupSnapshot, error) {
+	currentBackup := &velerov1api.Backup{}
+	if err := p.crClient.Get(ctx, crclient.ObjectKeyFromObject(backup), currentBackup); err != nil {
+		return nil, errors.Wrap(err, "failed to mark Backup for VolumeGroupSnapshot cleanup")
+	}
+	if currentBackup.Annotations[velerov1api.VolumeGroupSnapshotBackupAnnotation] != "true" {
+		updatedBackup := currentBackup.DeepCopy()
+		kubeutil.AddAnnotations(&updatedBackup.ObjectMeta, map[string]string{
+			velerov1api.VolumeGroupSnapshotBackupAnnotation: "true",
+		})
+		if err := p.crClient.Patch(ctx, updatedBackup, crclient.MergeFrom(currentBackup)); err != nil {
+			return nil, errors.Wrap(err, "failed to mark Backup for VolumeGroupSnapshot cleanup")
+		}
+	}
 	vgsLabels := map[string]string{
 		velerov1api.BackupNameLabel: label.GetValidName(backup.Name),
 		velerov1api.BackupUIDLabel:  string(backup.UID),
@@ -1052,20 +1065,6 @@ func hasOwnerReference(obj metav1.Object, vgs *volumegroupsnapshotv1beta2.Volume
 	return false
 }
 
-// removeVGSOwnerReference strips any owner reference pointing at the given VGS
-// (matched by Kind + UID, version-independent).
-func removeVGSOwnerReference(obj metav1.Object, vgs *volumegroupsnapshotv1beta2.VolumeGroupSnapshot) {
-	refs := obj.GetOwnerReferences()
-	kept := make([]metav1.OwnerReference, 0, len(refs))
-	for _, ref := range refs {
-		if ref.Kind == kuberesource.VGSKind && ref.UID == vgs.UID {
-			continue
-		}
-		kept = append(kept, ref)
-	}
-	obj.SetOwnerReferences(kept)
-}
-
 func (p *pvcBackupItemAction) updateVGSCreatedVS(
 	ctx context.Context,
 	vsMap map[string]*snapshotv1api.VolumeSnapshot,
@@ -1084,13 +1083,6 @@ func (p *pvcBackupItemAction) updateVGSCreatedVS(
 			if err := p.crClient.Get(ctx, crclient.ObjectKeyFromObject(vs), latestVS); err != nil {
 				return errors.Wrapf(err, "failed to get latest VolumeSnapshot %s (PVC %s)", vs.Name, pvcName)
 			}
-
-			// Remove VGS owner ref (matched by Kind + UID, version-independent)
-			removeVGSOwnerReference(latestVS, vgs)
-
-			// Remove known finalizers
-			controllerutil.RemoveFinalizer(latestVS, VolumeSnapshotFinalizerGroupProtection)
-			controllerutil.RemoveFinalizer(latestVS, VolumeSnapshotFinalizerSourceProtection)
 
 			// Add Velero labels
 			if latestVS.Labels == nil {
@@ -1126,9 +1118,6 @@ func (p *pvcBackupItemAction) patchVGSCDeletionPolicy(ctx context.Context, vgs *
 		if vgsc.Spec.DeletionPolicy == snapshotv1api.VolumeSnapshotContentDelete {
 			p.log.Infof("Patching VGSC %s to Retain deletionPolicy", *vgscName)
 			vgsc.Spec.DeletionPolicy = snapshotv1api.VolumeSnapshotContentRetain
-			if _, err := csi.UpdateVGSC(ctx, p.crClient, vgsc); err != nil {
-				return errors.Wrapf(err, "failed to update VGSC %s deletionPolicy", *vgscName)
-			}
 		} else {
 			p.log.Infof("VGSC %s already set to deletionPolicy=%s", *vgscName, vgsc.Spec.DeletionPolicy)
 		}
@@ -1143,27 +1132,6 @@ func (p *pvcBackupItemAction) patchVGSCDeletionPolicy(ctx context.Context, vgs *
 
 		return nil
 	})
-}
-
-func (p *pvcBackupItemAction) deleteVGSAndVGSC(ctx context.Context, vgs *volumegroupsnapshotv1beta2.VolumeGroupSnapshot) error {
-	if vgs.Status != nil && vgs.Status.BoundVolumeGroupSnapshotContentName != nil {
-		vgscName := *vgs.Status.BoundVolumeGroupSnapshotContentName
-		p.log.Infof("Deleting VolumeGroupSnapshotContent %s", vgscName)
-		if err := csi.DeleteVGSC(ctx, p.crClient, vgscName); err != nil && !apierrors.IsNotFound(err) {
-			p.log.Warnf("Failed to delete VolumeGroupSnapshotContent %s: %v", vgscName, err)
-			return errors.Wrapf(err, "failed to delete VolumeGroupSnapshotContent %s", vgscName)
-		}
-	} else {
-		p.log.Infof("No BoundVolumeGroupSnapshotContentName set in VolumeGroupSnapshot %s/%s", vgs.Namespace, vgs.Name)
-	}
-
-	p.log.Infof("Deleting VolumeGroupSnapshot %s/%s", vgs.Namespace, vgs.Name)
-	if err := csi.DeleteVGS(ctx, p.crClient, vgs.Namespace, vgs.Name); err != nil && !apierrors.IsNotFound(err) {
-		p.log.Warnf("Failed to delete VolumeGroupSnapshot %s/%s: %v", vgs.Namespace, vgs.Name, err)
-		return errors.Wrapf(err, "failed to delete VolumeGroupSnapshot %s/%s", vgs.Namespace, vgs.Name)
-	}
-
-	return nil
 }
 
 func (p *pvcBackupItemAction) waitForVGSCBinding(
