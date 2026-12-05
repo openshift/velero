@@ -258,6 +258,7 @@ type VeleroOptions struct {
 	PodVolumeOperationTimeout        time.Duration
 	Plugins                          []string
 	NoDefaultBackupLocation          bool
+	ExcludeNamespaceFromBackup       bool
 	CACertData                       []byte
 	Features                         []string
 	DefaultVolumesToFsBackup         bool

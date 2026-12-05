@@ -75,6 +75,7 @@ type Options struct {
 	PodVolumeOperationTimeout        time.Duration
 	Plugins                          flag.StringArray
 	NoDefaultBackupLocation          bool
+	ExcludeNamespaceFromBackup       bool
 	CRDsOnly                         bool
 	CACertFile                       string
 	Features                         string
@@ -331,6 +332,7 @@ func (o *Options) AsVeleroOptions() (*install.VeleroOptions, error) {
 		PodVolumeOperationTimeout:        o.PodVolumeOperationTimeout,
 		Plugins:                          o.Plugins,
 		NoDefaultBackupLocation:          o.NoDefaultBackupLocation,
+		ExcludeNamespaceFromBackup:       o.ExcludeNamespaceFromBackup,
 		CACertData:                       caCertData,
 		Features:                         strings.Split(o.Features, ","),
 		DefaultVolumesToFsBackup:         o.DefaultVolumesToFsBackup,
