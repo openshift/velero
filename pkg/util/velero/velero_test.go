@@ -26,9 +26,9 @@ import (
 	corev1api "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/util/boolptr"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/util/boolptr"
 )
 
 func TestGetNodeSelectorFromVeleroServer(t *testing.T) {
@@ -453,14 +453,7 @@ func TestGetVolumeMountsFromVeleroServer(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got := GetVolumeMountsFromVeleroServer(test.deploy)
-			if len(got) != len(test.want) {
-				t.Errorf("expected volume mounts to have %d elements, got %d", len(test.want), len(got))
-			}
-			for i, want := range test.want {
-				if got[i] != want {
-					t.Errorf("expected volume mount at index %d to be %v, got %v", i, want, got[i])
-				}
-			}
+			assert.Equal(t, test.want, got)
 		})
 	}
 }
