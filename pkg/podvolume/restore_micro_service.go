@@ -32,12 +32,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/datapath"
-	"github.com/vmware-tanzu/velero/pkg/repository"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/internal/credentials"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/datapath"
+	"github.com/velero-io/velero/pkg/repository"
+	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/kube"
 
 	cachetool "k8s.io/client-go/tools/cache"
 )
@@ -126,6 +126,7 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 	})
 
 	pvr := &velerov1api.PodVolumeRestore{}
+	var lastGetErr error
 	err := wait.PollUntilContextCancel(ctx, 500*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		err := r.client.Get(ctx, types.NamespacedName{
 			Namespace: r.namespace,
@@ -136,7 +137,9 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 		}
 
 		if err != nil {
-			return true, errors.Wrapf(err, "error to get PVR %s", r.pvrName)
+			lastGetErr = errors.Wrapf(err, "error to get PVR %s", r.pvrName)
+			log.WithError(lastGetErr).Warn("Failed to get PVR, retrying")
+			return false, nil
 		}
 
 		if pvr.Status.Phase == velerov1api.PodVolumeRestorePhaseInProgress {
@@ -146,6 +149,7 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 		}
 	})
 	if err != nil {
+		err = errors.Join(err, lastGetErr)
 		log.WithError(err).Error("Failed to wait PVR")
 		return "", errors.Wrap(err, "error waiting for PVR")
 	}
@@ -184,12 +188,14 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 
 	log.Info("Async fs br init")
 
-	if err := fsRestore.StartRestore(pvr.Spec.SnapshotID, r.sourceTargetPath, pvr.Spec.UploaderSettings, &datapath.RestoreStartParam{}); err != nil {
+	if err := fsRestore.StartRestore(pvr.Spec.SnapshotID, r.sourceTargetPath, pvr.Spec.UploaderSettings, &datapath.RestoreStartParam{
+		Incremental: pvr.Spec.RestoreType == string(velerov1api.VolumeDataPolicyTypeIncremental),
+	}); err != nil {
 		return "", errors.Wrap(err, "error starting data path restore")
 	}
 
 	log.Info("Async fs restore data path started")
-	r.eventRecorder.Event(pvr, false, datapath.EventReasonStarted, fmt.Sprintf("Data path for %s started", pvr.Name))
+	r.eventRecorder.Event(pvr, false, datapath.EventReasonStarted, "Data path for %s started", pvr.Name)
 
 	result := ""
 	select {
@@ -206,7 +212,7 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 		log.WithError(err).Error("Async fs restore was not completed")
 	}
 
-	r.eventRecorder.EndingEvent(pvr, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s stopped", pvr.Name))
+	r.eventRecorder.EndingEvent(pvr, false, datapath.EventReasonStopped, "Data path for %s stopped", pvr.Name)
 
 	return result, err
 }
@@ -265,7 +271,7 @@ func (r *RestoreMicroService) OnPvrCancelled(ctx context.Context, namespace stri
 	log := r.logger.WithField("PVR", pvrName)
 	log.Warn("Async fs restore data path canceled")
 
-	r.eventRecorder.Event(r.pvr, false, datapath.EventReasonCancelled, fmt.Sprintf("Data path for PVR %s canceled", pvrName))
+	r.eventRecorder.Event(r.pvr, false, datapath.EventReasonCancelled, "Data path for PVR %s canceled", pvrName)
 	r.resultSignal <- dataPathResult{
 		err: errors.New(datapath.ErrCancelled),
 	}
@@ -297,12 +303,12 @@ func (r *RestoreMicroService) closeDataPath(ctx context.Context, pvrName string)
 func (r *RestoreMicroService) cancelPodVolumeRestore(pvr *velerov1api.PodVolumeRestore) {
 	r.logger.WithField("PVR", pvr.Name).Info("PVR is being canceled")
 
-	r.eventRecorder.Event(pvr, false, datapath.EventReasonCancelling, fmt.Sprintf("Canceling for PVR %s", pvr.Name))
+	r.eventRecorder.Event(pvr, false, datapath.EventReasonCancelling, "Canceling for PVR %s", pvr.Name)
 
 	fsBackup := r.dataPathMgr.GetAsyncBR(pvr.Name)
 	if fsBackup == nil {
 		r.OnPvrCancelled(r.ctx, pvr.GetNamespace(), pvr.GetName())
-		r.eventRecorder.EndingEvent(pvr, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s exited without start", pvr.Name))
+		r.eventRecorder.EndingEvent(pvr, false, datapath.EventReasonStopped, "Data path for %s exited without start", pvr.Name)
 	} else {
 		fsBackup.Cancel()
 	}

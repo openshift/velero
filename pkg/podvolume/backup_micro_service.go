@@ -19,7 +19,6 @@ package podvolume
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -32,12 +31,13 @@ import (
 	cachetool "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/datapath"
-	"github.com/vmware-tanzu/velero/pkg/repository"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/internal/credentials"
+	veleroshared "github.com/velero-io/velero/pkg/apis/velero/shared"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/datapath"
+	"github.com/velero-io/velero/pkg/repository"
+	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/kube"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
@@ -133,6 +133,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 	})
 
 	pvb := &velerov1api.PodVolumeBackup{}
+	var lastGetErr error
 	err := wait.PollUntilContextCancel(ctx, 500*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		err := r.client.Get(ctx, types.NamespacedName{
 			Namespace: r.namespace,
@@ -144,7 +145,9 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		}
 
 		if err != nil {
-			return true, errors.Wrapf(err, "error to get PVB %s", r.pvbName)
+			lastGetErr = errors.Wrapf(err, "error to get PVB %s", r.pvbName)
+			log.WithError(lastGetErr).Warn("Failed to get PVB, retrying")
+			return false, nil
 		}
 
 		if pvb.Status.Phase == velerov1api.PodVolumeBackupPhaseInProgress {
@@ -155,6 +158,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 	})
 
 	if err != nil {
+		err = errors.Join(err, lastGetErr)
 		log.WithError(err).Error("Failed to wait PVB")
 		return "", errors.Wrap(err, "error waiting for PVB")
 	}
@@ -193,17 +197,30 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 
 	tags := map[string]string{}
 
+	// "none" requests a full backup. "auto" requests that the data mover finds the most
+	// recent backup of the same volume as parent, which is what an empty ParentSnapshot
+	// already does, so both map to "".
+	parentSnapshot := pvb.Spec.ParentSnapshot
+	forceFull := false
+	switch pvb.Spec.ParentSnapshot {
+	case veleroshared.ParentSnapshotNone:
+		parentSnapshot = ""
+		forceFull = true
+	case veleroshared.ParentSnapshotAuto:
+		parentSnapshot = ""
+	}
+
 	if err := fsBackup.StartBackup(r.sourceTargetPath, pvb.Spec.UploaderSettings, &datapath.BackupStartParam{
 		RealSource:     GetRealSource(pvb),
-		ParentSnapshot: "",
-		ForceFull:      false,
+		ParentSnapshot: parentSnapshot,
+		ForceFull:      forceFull,
 		Tags:           tags,
 	}); err != nil {
 		return "", errors.Wrap(err, "error starting data path backup")
 	}
 
 	log.Info("Async fs backup data path started")
-	r.eventRecorder.Event(pvb, false, datapath.EventReasonStarted, fmt.Sprintf("Data path for %s started", pvb.Name))
+	r.eventRecorder.Event(pvb, false, datapath.EventReasonStarted, "Data path for %s started", pvb.Name)
 
 	result := ""
 	select {
@@ -220,7 +237,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		log.WithError(err).Error("Async fs backup was not completed")
 	}
 
-	r.eventRecorder.EndingEvent(pvb, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s stopped", pvb.Name))
+	r.eventRecorder.EndingEvent(pvb, false, datapath.EventReasonStopped, "Data path for %s stopped", pvb.Name)
 
 	return result, err
 }
@@ -261,7 +278,7 @@ func (r *BackupMicroService) OnDataPathFailed(ctx context.Context, namespace str
 	log := r.logger.WithField("PVB", pvbName)
 	log.WithError(err).Error("Async fs backup data path failed")
 
-	r.eventRecorder.Event(r.pvb, false, datapath.EventReasonFailed, fmt.Sprintf("Data path for PVB %s failed, error %v", r.pvbName, err))
+	r.eventRecorder.Event(r.pvb, false, datapath.EventReasonFailed, "Data path for PVB %s failed, error %v", r.pvbName, err)
 	r.resultSignal <- dataPathResult{
 		err: errors.Wrapf(err, "Data path for PVB %s failed", r.pvbName),
 	}
@@ -271,7 +288,7 @@ func (r *BackupMicroService) OnDataPathCancelled(ctx context.Context, namespace 
 	log := r.logger.WithField("PVB", pvbName)
 	log.Warn("Async fs backup data path canceled")
 
-	r.eventRecorder.Event(r.pvb, false, datapath.EventReasonCancelled, fmt.Sprintf("Data path for PVB %s canceled", pvbName))
+	r.eventRecorder.Event(r.pvb, false, datapath.EventReasonCancelled, "Data path for PVB %s canceled", pvbName)
 	r.resultSignal <- dataPathResult{
 		err: errors.New(datapath.ErrCancelled),
 	}
@@ -303,12 +320,12 @@ func (r *BackupMicroService) closeDataPath(ctx context.Context, duName string) {
 func (r *BackupMicroService) cancelPodVolumeBackup(pvb *velerov1api.PodVolumeBackup) {
 	r.logger.WithField("PVB", pvb.Name).Info("PVB is being canceled")
 
-	r.eventRecorder.Event(pvb, false, datapath.EventReasonCancelling, fmt.Sprintf("Canceling for PVB %s", pvb.Name))
+	r.eventRecorder.Event(pvb, false, datapath.EventReasonCancelling, "Canceling for PVB %s", pvb.Name)
 
 	fsBackup := r.dataPathMgr.GetAsyncBR(pvb.Name)
 	if fsBackup == nil {
 		r.OnDataPathCancelled(r.ctx, pvb.GetNamespace(), pvb.GetName())
-		r.eventRecorder.EndingEvent(pvb, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s exited without start", pvb.Name))
+		r.eventRecorder.EndingEvent(pvb, false, datapath.EventReasonStopped, "Data path for %s exited without start", pvb.Name)
 	} else {
 		fsBackup.Cancel()
 	}

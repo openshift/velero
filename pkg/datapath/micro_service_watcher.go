@@ -19,9 +19,11 @@ package datapath
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -32,13 +34,13 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/kube"
 
 	ctrlcache "sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
-	"github.com/vmware-tanzu/velero/pkg/util/logging"
+	"github.com/velero-io/velero/pkg/util/logging"
 )
 
 const (
@@ -54,6 +56,7 @@ const (
 	EventReasonProgress   = "Data-Path-Progress"
 	EventReasonCancelling = "Data-Path-Canceling"
 	EventReasonStopped    = "Data-Path-Stopped"
+	EventReasonEvicted    = "Evicted"
 )
 
 type microServiceBRWatcher struct {
@@ -72,14 +75,16 @@ type microServiceBRWatcher struct {
 	associatedObject    string
 	eventCh             chan *corev1api.Event
 	podCh               chan *corev1api.Pod
-	startedFromEvent    bool
-	terminatedFromEvent bool
+	podChSync           sync.Once
+	startedFromEvent    atomic.Bool
+	terminatedFromEvent atomic.Bool
 	wgWatcher           sync.WaitGroup
 	eventInformer       ctrlcache.Informer
 	podInformer         ctrlcache.Informer
 	eventHandler        cache.ResourceEventHandlerRegistration
 	podHandler          cache.ResourceEventHandlerRegistration
 	watcherLock         sync.Mutex
+	eventMessages       sync.Map
 }
 
 func newMicroServiceBRWatcher(client client.Client, kubeClient kubernetes.Interface, mgr manager.Manager, taskType string, taskName string, namespace string,
@@ -115,6 +120,8 @@ func (ms *microServiceBRWatcher) Init(ctx context.Context, param any) error {
 		return errors.Wrap(err, "error getting pod informer")
 	}
 
+	ms.ctx, ms.cancel = context.WithCancel(ctx)
+
 	eventHandler, err := eventInformer.AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj any) {
@@ -123,7 +130,10 @@ func (ms *microServiceBRWatcher) Init(ctx context.Context, param any) error {
 					return
 				}
 
-				ms.eventCh <- evt
+				select {
+				case ms.eventCh <- evt:
+				case <-ms.ctx.Done():
+				}
 			},
 			UpdateFunc: func(_, obj any) {
 				evt := obj.(*corev1api.Event)
@@ -131,13 +141,19 @@ func (ms *microServiceBRWatcher) Init(ctx context.Context, param any) error {
 					return
 				}
 
-				ms.eventCh <- evt
+				select {
+				case ms.eventCh <- evt:
+				case <-ms.ctx.Done():
+				}
 			},
 		},
 	)
 	if err != nil {
 		return errors.Wrap(err, "error registering event handler")
 	}
+
+	ms.eventInformer = eventInformer
+	ms.eventHandler = eventHandler
 
 	podHandler, err := podInformer.AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
@@ -148,8 +164,32 @@ func (ms *microServiceBRWatcher) Init(ctx context.Context, param any) error {
 				}
 
 				if pod.Status.Phase == corev1api.PodSucceeded || pod.Status.Phase == corev1api.PodFailed {
-					ms.podCh <- pod
+					ms.podChSync.Do(func() {
+						ms.podCh <- pod
+					})
 				}
+			},
+			DeleteFunc: func(obj any) {
+				if deleted, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+					obj = deleted.Obj
+				}
+
+				pod, ok := obj.(*corev1api.Pod)
+				if !ok || pod.Namespace != ms.namespace || pod.Name != ms.thisPod {
+					return
+				}
+
+				if pod.Status.Phase == corev1api.PodSucceeded || pod.Status.Phase == corev1api.PodFailed {
+					return
+				}
+
+				pod = pod.DeepCopy()
+				pod.Status.Phase = corev1api.PodFailed
+				pod.Status.Message = "data path pod was deleted before completion"
+
+				ms.podChSync.Do(func() {
+					ms.podCh <- pod
+				})
 			},
 		},
 	)
@@ -157,16 +197,12 @@ func (ms *microServiceBRWatcher) Init(ctx context.Context, param any) error {
 		return errors.Wrap(err, "error registering pod handler")
 	}
 
+	ms.podInformer = podInformer
+	ms.podHandler = podHandler
+
 	if err := ms.reEnsureThisPod(ctx); err != nil {
 		return err
 	}
-
-	ms.eventInformer = eventInformer
-	ms.podInformer = podInformer
-	ms.eventHandler = eventHandler
-	ms.podHandler = podHandler
-
-	ms.ctx, ms.cancel = context.WithCancel(ctx)
 
 	ms.log.WithFields(
 		logrus.Fields{
@@ -239,7 +275,9 @@ func (ms *microServiceBRWatcher) reEnsureThisPod(ctx context.Context) error {
 	}
 
 	if thisPod.Status.Phase == corev1api.PodSucceeded || thisPod.Status.Phase == corev1api.PodFailed {
-		ms.podCh <- thisPod
+		ms.podChSync.Do(func() {
+			ms.podCh <- thisPod
+		})
 		ms.log.WithField("this pod", ms.thisPod).Infof("This pod comes to terminital status %s before watch start", thisPod.Status.Phase)
 	}
 
@@ -285,7 +323,7 @@ func (ms *microServiceBRWatcher) startWatch() {
 		}
 
 	epilogLoop:
-		for !ms.startedFromEvent || !ms.terminatedFromEvent {
+		for !ms.startedFromEvent.Load() || !ms.terminatedFromEvent.Load() {
 			select {
 			case <-ms.ctx.Done():
 				ms.log.Warn("Watch loop is canceled on waiting final event")
@@ -303,11 +341,11 @@ func (ms *microServiceBRWatcher) startWatch() {
 
 		logger.Infof("Finish waiting data path pod, phase %s, message %s", lastPod.Status.Phase, terminateMessage)
 
-		if !ms.startedFromEvent {
+		if !ms.startedFromEvent.Load() {
 			logger.Warn("VGDP seems not started")
 		}
 
-		if ms.startedFromEvent && !ms.terminatedFromEvent {
+		if ms.startedFromEvent.Load() && !ms.terminatedFromEvent.Load() {
 			logger.Warn("VGDP started but termination event is not received")
 		}
 
@@ -326,8 +364,12 @@ func (ms *microServiceBRWatcher) startWatch() {
 		} else {
 			if strings.HasSuffix(terminateMessage, ErrCancelled) {
 				ms.callbacks.OnCancelled(ms.ctx, ms.namespace, ms.taskName)
-			} else {
+			} else if terminateMessage != "" {
 				ms.callbacks.OnFailed(ms.ctx, ms.namespace, ms.taskName, errors.New(terminateMessage))
+			} else if msg, evicted := ms.eventMessages.Load(EventReasonEvicted); evicted {
+				ms.callbacks.OnFailed(ms.ctx, ms.namespace, ms.taskName, errors.New(msg.(string)))
+			} else {
+				ms.callbacks.OnFailed(ms.ctx, ms.namespace, ms.taskName, errors.New(lastPod.Status.Message))
 			}
 		}
 
@@ -338,7 +380,7 @@ func (ms *microServiceBRWatcher) startWatch() {
 func (ms *microServiceBRWatcher) onEvent(evt *corev1api.Event) {
 	switch evt.Reason {
 	case EventReasonStarted:
-		ms.startedFromEvent = true
+		ms.startedFromEvent.Store(true)
 		ms.log.Infof("Received data path start message: %s", evt.Message)
 	case EventReasonProgress:
 		ms.callbacks.OnProgress(ms.ctx, ms.namespace, ms.taskName, funcGetProgressFromMessage(evt.Message, ms.log))
@@ -351,8 +393,11 @@ func (ms *microServiceBRWatcher) onEvent(evt *corev1api.Event) {
 	case EventReasonCancelling:
 		ms.log.Infof("Received data path canceling message: %s", evt.Message)
 	case EventReasonStopped:
-		ms.terminatedFromEvent = true
+		ms.terminatedFromEvent.Store(true)
 		ms.log.Infof("Received data path stop message: %s", evt.Message)
+	case EventReasonEvicted:
+		ms.eventMessages.Store(EventReasonEvicted, fmt.Sprintf("data path pod was evicted, message: %s", evt.Message))
+		ms.log.Infof("Pod was evicted for data path %s, message: %s", ms.taskName, evt.Message)
 	default:
 		ms.log.Infof("Received event for data path %s, reason: %s, message: %s", ms.taskName, evt.Reason, evt.Message)
 	}

@@ -18,7 +18,6 @@ package datamover
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -30,13 +29,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	"github.com/vmware-tanzu/velero/pkg/datapath"
-	"github.com/vmware-tanzu/velero/pkg/repository"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/internal/credentials"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	"github.com/velero-io/velero/pkg/cbtservice"
+	"github.com/velero-io/velero/pkg/datapath"
+	"github.com/velero-io/velero/pkg/repository"
+	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/kube"
 
 	cachetool "k8s.io/client-go/tools/cache"
 )
@@ -63,11 +63,14 @@ type RestoreMicroService struct {
 	ddHandler  cachetool.ResourceEventHandlerRegistration
 	nodeName   string
 	cacheDir   string
+
+	volumeID   string
+	cbtService cbtservice.Service
 }
 
 func NewRestoreMicroService(ctx context.Context, client client.Client, kubeClient kubernetes.Interface, dataDownloadName string, namespace string, nodeName string,
 	sourceTargetPath datapath.AccessPoint, dataPathMgr *datapath.Manager, repoEnsurer *repository.Ensurer, cred *credentials.CredentialGetter,
-	ddInformer cache.Informer, cacheDir string, log logrus.FieldLogger) *RestoreMicroService {
+	ddInformer cache.Informer, cacheDir string, volumeID string, cbtService cbtservice.Service, log logrus.FieldLogger) *RestoreMicroService {
 	return &RestoreMicroService{
 		ctx:              ctx,
 		client:           client,
@@ -83,6 +86,8 @@ func NewRestoreMicroService(ctx context.Context, client client.Client, kubeClien
 		resultSignal:     make(chan dataPathResult),
 		ddInformer:       ddInformer,
 		cacheDir:         cacheDir,
+		volumeID:         volumeID,
+		cbtService:       cbtService,
 	}
 }
 
@@ -125,6 +130,7 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 	})
 
 	dd := &velerov2alpha1api.DataDownload{}
+	var lastGetErr error
 	err := wait.PollUntilContextCancel(ctx, 500*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		err := r.client.Get(ctx, types.NamespacedName{
 			Namespace: r.namespace,
@@ -135,7 +141,9 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 		}
 
 		if err != nil {
-			return true, errors.Wrapf(err, "error to get dd %s", r.dataDownloadName)
+			lastGetErr = errors.Wrapf(err, "error to get dd %s", r.dataDownloadName)
+			log.WithError(lastGetErr).Warn("Failed to get dd, retrying")
+			return false, nil
 		}
 
 		if dd.Status.Phase == velerov2alpha1api.DataDownloadPhaseInProgress {
@@ -145,6 +153,7 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 		}
 	})
 	if err != nil {
+		err = errors.Join(err, lastGetErr)
 		log.WithError(err).Error("Failed to wait dd")
 		return "", errors.Wrap(err, "error waiting for dd")
 	}
@@ -179,19 +188,28 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 		}); err != nil {
 		return "", errors.Wrap(err, "error to initialize data path")
 	}
-	log.Info("fs init")
+	log.Info("Async br init")
 
-	if err := dp.StartRestore(dd.Spec.SnapshotID, r.sourceTargetPath, dd.Spec.DataMoverConfig, &datapath.RestoreStartParam{}); err != nil {
+	param := &datapath.RestoreStartParam{
+		Incremental: dd.Spec.RestoreType == string(velerov1api.VolumeDataPolicyTypeIncremental),
+		CBTService:  r.cbtService,
+	}
+	if dd.Spec.CSISnapshot != nil {
+		param.VolumeSnapshotNamespace = dd.Spec.CSISnapshot.VolumeSnapshotNamespace
+		param.VolumeSnapshotName = dd.Spec.CSISnapshot.VolumeSnapshot
+		param.VolumeID = r.volumeID
+	}
+	if err := dp.StartRestore(dd.Spec.SnapshotID, r.sourceTargetPath, dd.Spec.DataMoverConfig, param); err != nil {
 		return "", errors.Wrap(err, "error starting data path restore")
 	}
 
-	log.Info("Async fs restore data path started")
-	r.eventRecorder.Event(dd, false, datapath.EventReasonStarted, fmt.Sprintf("Data path for %s started", dd.Name))
+	log.Info("Async restore data path started")
+	r.eventRecorder.Event(dd, false, datapath.EventReasonStarted, "Data path for %s started", dd.Name)
 
 	result := ""
 	select {
 	case <-ctx.Done():
-		err = errors.New("timed out waiting for fs restore to complete")
+		err = errors.New("timed out waiting for restore to complete")
 		break
 	case res := <-r.resultSignal:
 		err = res.err
@@ -200,10 +218,10 @@ func (r *RestoreMicroService) RunCancelableDataPath(ctx context.Context) (string
 	}
 
 	if err != nil {
-		log.WithError(err).Error("Async fs restore was not completed")
+		log.WithError(err).Error("Async restore was not completed")
 	}
 
-	r.eventRecorder.EndingEvent(dd, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s stopped", dd.Name))
+	r.eventRecorder.EndingEvent(dd, false, datapath.EventReasonStopped, "Data path for %s stopped", dd.Name)
 
 	return result, err
 }
@@ -242,7 +260,7 @@ func (r *RestoreMicroService) OnDataDownloadFailed(ctx context.Context, namespac
 	log := r.logger.WithField("datadownload", ddName)
 	log.WithError(err).Error("Async restore data path failed")
 
-	r.eventRecorder.Event(r.dataDownload, false, datapath.EventReasonFailed, fmt.Sprintf("Data path for data download %s failed, error %v", r.dataDownloadName, err))
+	r.eventRecorder.Event(r.dataDownload, false, datapath.EventReasonFailed, "Data path for data download %s failed, error %v", r.dataDownloadName, err)
 	r.resultSignal <- dataPathResult{
 		err: errors.Wrapf(err, "Data path for data download %s failed", r.dataDownloadName),
 	}
@@ -252,7 +270,7 @@ func (r *RestoreMicroService) OnDataDownloadCancelled(ctx context.Context, names
 	log := r.logger.WithField("datadownload", ddName)
 	log.Warn("Async restore data path canceled")
 
-	r.eventRecorder.Event(r.dataDownload, false, datapath.EventReasonCancelled, fmt.Sprintf("Data path for data download %s canceled", ddName))
+	r.eventRecorder.Event(r.dataDownload, false, datapath.EventReasonCancelled, "Data path for data download %s canceled", ddName)
 	r.resultSignal <- dataPathResult{
 		err: errors.New(datapath.ErrCancelled),
 	}
@@ -273,9 +291,9 @@ func (r *RestoreMicroService) OnDataDownloadProgress(ctx context.Context, namesp
 }
 
 func (r *RestoreMicroService) closeDataPath(ctx context.Context, ddName string) {
-	fsRestore := r.dataPathMgr.GetAsyncBR(ddName)
-	if fsRestore != nil {
-		fsRestore.Close(ctx)
+	asyncBR := r.dataPathMgr.GetAsyncBR(ddName)
+	if asyncBR != nil {
+		asyncBR.Close(ctx)
 	}
 
 	r.dataPathMgr.RemoveAsyncBR(ddName)
@@ -284,13 +302,13 @@ func (r *RestoreMicroService) closeDataPath(ctx context.Context, ddName string) 
 func (r *RestoreMicroService) cancelDataDownload(dd *velerov2alpha1api.DataDownload) {
 	r.logger.WithField("DataDownload", dd.Name).Info("Data download is being canceled")
 
-	r.eventRecorder.Event(dd, false, datapath.EventReasonCancelling, fmt.Sprintf("Canceling for data download %s", dd.Name))
+	r.eventRecorder.Event(dd, false, datapath.EventReasonCancelling, "Canceling for data download %s", dd.Name)
 
-	fsBackup := r.dataPathMgr.GetAsyncBR(dd.Name)
-	if fsBackup == nil {
+	asyncBR := r.dataPathMgr.GetAsyncBR(dd.Name)
+	if asyncBR == nil {
 		r.OnDataDownloadCancelled(r.ctx, dd.GetNamespace(), dd.GetName())
-		r.eventRecorder.EndingEvent(dd, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s exited without start", dd.Name))
+		r.eventRecorder.EndingEvent(dd, false, datapath.EventReasonStopped, "Data path for %s exited without start", dd.Name)
 	} else {
-		fsBackup.Cancel()
+		asyncBR.Cancel()
 	}
 }

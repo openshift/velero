@@ -18,9 +18,6 @@ package backend
 
 import (
 	"context"
-	"os"
-	"slices"
-	"time"
 
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/repo/blob"
@@ -28,15 +25,15 @@ import (
 	"github.com/kopia/kopia/repo/content"
 	"github.com/kopia/kopia/repo/encryption"
 	"github.com/kopia/kopia/repo/format"
-	"github.com/kopia/kopia/repo/hashing"
 	"github.com/kopia/kopia/repo/splitter"
 
-	"github.com/vmware-tanzu/velero/pkg/repository/udmrepo"
+	"github.com/velero-io/velero/pkg/repository/udmrepo"
 )
 
 const (
-	DefaultCacheLimitMB    = 5000
-	maxCacheDurationSecond = 30
+	DefaultCacheLimitMB     = 5000
+	maxCacheDurationSecond  = 30
+	defaultHashingAlgorithm = "HMAC-SHA256-128"
 )
 
 func setupLimits(ctx context.Context, flags map[string]string) throttling.Limits {
@@ -49,28 +46,16 @@ func setupLimits(ctx context.Context, flags map[string]string) throttling.Limits
 	}
 }
 
-// Helper function to choose between environment variable and default kopia algorithm value
-func getKopiaAlgorithm(key, envKey string, flags map[string]string, supportedAlgorithms []string, defaultValue string) string {
-	algorithm := os.Getenv(envKey)
-	if len(algorithm) > 0 {
-		if slices.Contains(supportedAlgorithms, algorithm) {
-			return algorithm
-		}
-	}
-
-	return optionalHaveStringWithDefault(key, flags, defaultValue)
-}
-
 // SetupNewRepositoryOptions setups the options when creating a new Kopia repository
 func SetupNewRepositoryOptions(ctx context.Context, flags map[string]string) repo.NewRepositoryOptions {
 	return repo.NewRepositoryOptions{
 		BlockFormat: format.ContentFormat{
-			Hash:       getKopiaAlgorithm(udmrepo.StoreOptionGenHashAlgo, "KOPIA_HASHING_ALGORITHM", flags, hashing.SupportedAlgorithms(), hashing.DefaultAlgorithm),
-			Encryption: getKopiaAlgorithm(udmrepo.StoreOptionGenEncryptAlgo, "KOPIA_ENCRYPTION_ALGORITHM", flags, encryption.SupportedAlgorithms(false), encryption.DefaultAlgorithm),
+			Hash:       optionalHaveStringWithDefault(udmrepo.StoreOptionGenHashAlgo, flags, defaultHashingAlgorithm),
+			Encryption: optionalHaveStringWithDefault(udmrepo.StoreOptionGenEncryptAlgo, flags, encryption.DefaultAlgorithm),
 		},
 
 		ObjectFormat: format.ObjectFormat{
-			Splitter: getKopiaAlgorithm(udmrepo.StoreOptionGenSplitAlgo, "KOPIA_SPLITTER_ALGORITHM", flags, splitter.SupportedAlgorithms(), splitter.DefaultAlgorithm),
+			Splitter: optionalHaveStringWithDefault(udmrepo.StoreOptionGenSplitAlgo, flags, splitter.DefaultAlgorithm),
 		},
 
 		RetentionMode:   blob.RetentionMode(optionalHaveString(udmrepo.StoreOptionGenRetentionMode, flags)),
@@ -96,7 +81,7 @@ func SetupConnectOptions(ctx context.Context, repoOptions udmrepo.RepoOptions) r
 			// hardLimit 100%
 			ContentCacheSizeLimitBytes:  dataCacheLimit << 10,
 			MetadataCacheSizeLimitBytes: metadataCacheLimit << 10,
-			MaxListCacheDuration:        content.DurationSeconds(time.Duration(maxCacheDurationSecond) * time.Second),
+			MaxListCacheDuration:        content.DurationSeconds(maxCacheDurationSecond),
 		},
 		ClientOptions: repo.ClientOptions{
 			Hostname:    optionalHaveString(udmrepo.GenOptionOwnerDomain, repoOptions.GeneralOptions),

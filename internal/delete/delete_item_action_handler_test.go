@@ -26,16 +26,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
-	"github.com/vmware-tanzu/velero/pkg/discovery"
-	"github.com/vmware-tanzu/velero/pkg/plugin/velero"
-	"github.com/vmware-tanzu/velero/pkg/test"
-	kubeutil "github.com/vmware-tanzu/velero/pkg/util/kube"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
+	"github.com/velero-io/velero/pkg/discovery"
+	"github.com/velero-io/velero/pkg/plugin/velero"
+	"github.com/velero-io/velero/pkg/test"
+	kubeutil "github.com/velero-io/velero/pkg/util/kube"
 )
 
 func TestInvokeDeleteItemActionsRunForCorrectItems(t *testing.T) {
@@ -154,9 +151,9 @@ func TestInvokeDeleteItemActionsRunForCorrectItems(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			// test harness contains the fake API server/discovery client
-			h := newHarness(t)
+			h, dh := newHarness(t)
 			for _, r := range tc.apiResources {
-				h.addResource(t, r)
+				h.AddResource(t, dh, r)
 			}
 
 			// Get the plugins out of the map in order to use them.
@@ -169,7 +166,7 @@ func TestInvokeDeleteItemActionsRunForCorrectItems(t *testing.T) {
 				Backup:          tc.backup,
 				BackupReader:    tc.tarball,
 				Filesystem:      fs,
-				DiscoveryHelper: h.discoveryHelper,
+				DiscoveryHelper: dh,
 				Actions:         actions,
 				Log:             log,
 			}
@@ -187,46 +184,15 @@ func TestInvokeDeleteItemActionsRunForCorrectItems(t *testing.T) {
 	}
 }
 
-// TODO: unify this with the test harness in pkg/restore/restore_test.go
-type harness struct {
-	*test.APIServer
-	discoveryHelper discovery.Helper
-}
-
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) (*test.Harness, discovery.Helper) {
 	t.Helper()
 
 	apiServer := test.NewAPIServer(t)
 	log := logrus.StandardLogger()
-
-	discoveryHelper, err := discovery.NewHelper(apiServer.DiscoveryClient, log)
+	dh, err := discovery.NewHelper(apiServer.DiscoveryClient, log)
 	require.NoError(t, err)
 
-	return &harness{
-		APIServer:       apiServer,
-		discoveryHelper: discoveryHelper,
-	}
-}
-
-// addResource adds an APIResource and it's items to a faked API server for testing.
-func (h *harness) addResource(t *testing.T, resource *test.APIResource) {
-	t.Helper()
-
-	h.DiscoveryClient.WithAPIResource(resource)
-	require.NoError(t, h.discoveryHelper.Refresh())
-
-	for _, item := range resource.Items {
-		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(item)
-		require.NoError(t, err)
-
-		unstructuredObj := &unstructured.Unstructured{Object: obj}
-		if resource.Namespaced {
-			_, err = h.DynamicClient.Resource(resource.GVR()).Namespace(item.GetNamespace()).Create(t.Context(), unstructuredObj, metav1.CreateOptions{})
-		} else {
-			_, err = h.DynamicClient.Resource(resource.GVR()).Create(t.Context(), unstructuredObj, metav1.CreateOptions{})
-		}
-		require.NoError(t, err)
-	}
+	return test.NewHarness(t, apiServer), dh
 }
 
 // recordResourcesAction is a delete item action that can be configured to run
@@ -278,6 +244,30 @@ func TestInvokeDeleteItemActionsWithNoPlugins(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// Items that no DeleteItemAction applies to must not be read at all. The
+// persistent volume below is not valid JSON, so reading it would fail.
+func TestInvokeDeleteActionsSkipsItemsWithNoApplicableActions(t *testing.T) {
+	h, dh := newHarness(t)
+	h.AddResource(t, dh, test.Pods())
+	h.AddResource(t, dh, test.PVs())
+
+	action := new(recordResourcesAction).ForResource("pods")
+	c := &Context{
+		Backup: builder.ForBackup("velero", "velero").Result(),
+		BackupReader: test.NewTarWriter(t).
+			AddItems("pods", builder.ForPod("ns-1", "pod-1").Result()).
+			Add("resources/persistentvolumes/cluster/pv-1.json", []byte("not json")).
+			Done(),
+		Filesystem:      test.NewFakeFileSystem(),
+		DiscoveryHelper: dh,
+		Actions:         []velero.DeleteItemAction{action},
+		Log:             logrus.StandardLogger(),
+	}
+
+	require.NoError(t, InvokeDeleteActions(c))
+	assert.Equal(t, []string{"ns-1/pod-1"}, action.ids)
+}
+
 // failingAction is a DeleteItemAction that always returns an error from Execute.
 // It is used to verify that InvokeDeleteActions surfaces plugin errors instead
 // of swallowing them.
@@ -306,14 +296,14 @@ func TestInvokeDeleteActionsReturnsPluginErrors(t *testing.T) {
 
 	action := &failingAction{err: errors.New("could not delete artifact")}
 
-	h := newHarness(t)
-	h.addResource(t, test.Pods())
+	h, dh := newHarness(t)
+	h.AddResource(t, dh, test.Pods())
 
 	c := &Context{
 		Backup:          builder.ForBackup("velero", "velero").Result(),
 		BackupReader:    tarball,
 		Filesystem:      fs,
-		DiscoveryHelper: h.discoveryHelper,
+		DiscoveryHelper: dh,
 		Actions:         []velero.DeleteItemAction{action},
 		Log:             log,
 	}

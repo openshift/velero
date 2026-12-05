@@ -19,7 +19,6 @@ package datamover
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -32,15 +31,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/vmware-tanzu/velero/internal/credentials"
-	veleroshared "github.com/vmware-tanzu/velero/pkg/apis/velero/shared"
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	"github.com/vmware-tanzu/velero/pkg/cbtservice"
-	"github.com/vmware-tanzu/velero/pkg/datapath"
-	"github.com/vmware-tanzu/velero/pkg/repository"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	"github.com/vmware-tanzu/velero/pkg/util/kube"
+	"github.com/velero-io/velero/internal/credentials"
+	veleroshared "github.com/velero-io/velero/pkg/apis/velero/shared"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	"github.com/velero-io/velero/pkg/cbtservice"
+	"github.com/velero-io/velero/pkg/datapath"
+	"github.com/velero-io/velero/pkg/repository"
+	"github.com/velero-io/velero/pkg/uploader"
+	"github.com/velero-io/velero/pkg/util/kube"
 )
 
 const (
@@ -143,6 +142,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 	})
 
 	du := &velerov2alpha1api.DataUpload{}
+	var lastGetErr error
 	err := wait.PollUntilContextCancel(ctx, 500*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		err := r.client.Get(ctx, types.NamespacedName{
 			Namespace: r.namespace,
@@ -154,7 +154,9 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		}
 
 		if err != nil {
-			return true, errors.Wrapf(err, "error to get du %s", r.dataUploadName)
+			lastGetErr = errors.Wrapf(err, "error to get du %s", r.dataUploadName)
+			log.WithError(lastGetErr).Warn("Failed to get du, retrying")
+			return false, nil
 		}
 
 		if du.Status.Phase == velerov2alpha1api.DataUploadPhaseInProgress {
@@ -165,6 +167,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 	})
 
 	if err != nil {
+		err = errors.Join(err, lastGetErr)
 		log.WithError(err).Error("Failed to wait du")
 		return "", errors.Wrap(err, "error waiting for du")
 	}
@@ -185,7 +188,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		return "", errors.Wrap(err, "error to create data path")
 	}
 
-	log.Debug("Async fs br created")
+	log.Debug("Async br created")
 
 	if err := dp.Init(ctx, &datapath.InitParam{
 		BSLName:           du.Spec.BackupStorageLocation,
@@ -199,18 +202,23 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		return "", errors.Wrap(err, "error to initialize data path")
 	}
 
-	log.Info("Async fs br init")
+	log.Info("Async br init")
 
 	tags := map[string]string{
 		velerov1api.AsyncOperationIDLabel: du.Labels[velerov1api.AsyncOperationIDLabel],
 	}
 
-	// Modify the ParentSnapshot to "" and ForceFull to true when ParentSnapshot is "none".
+	// "none" requests a full backup. "auto" requests that the data mover finds the most
+	// recent backup of the same volume as parent, which is what an empty ParentSnapshot
+	// already does, so both map to "".
 	parentSnapshot := du.Spec.ParentSnapshot
 	forceFull := false
-	if du.Spec.ParentSnapshot == veleroshared.DataUploadParentSnapshotNone {
+	switch du.Spec.ParentSnapshot {
+	case veleroshared.ParentSnapshotNone:
 		parentSnapshot = ""
 		forceFull = true
+	case veleroshared.ParentSnapshotAuto:
+		parentSnapshot = ""
 	}
 
 	if err := dp.StartBackup(r.sourceTargetPath, du.Spec.DataMoverConfig, &datapath.BackupStartParam{
@@ -226,13 +234,13 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		return "", errors.Wrap(err, "error starting data path backup")
 	}
 
-	log.Info("Async fs backup data path started")
-	r.eventRecorder.Event(du, false, datapath.EventReasonStarted, fmt.Sprintf("Data path for %s started", du.Name))
+	log.Info("Async backup data path started")
+	r.eventRecorder.Event(du, false, datapath.EventReasonStarted, "Data path for %s started", du.Name)
 
 	result := ""
 	select {
 	case <-ctx.Done():
-		err = errors.New("timed out waiting for fs backup to complete")
+		err = errors.New("timed out waiting for backup to complete")
 		break
 	case res := <-r.resultSignal:
 		err = res.err
@@ -244,7 +252,7 @@ func (r *BackupMicroService) RunCancelableDataPath(ctx context.Context) (string,
 		log.WithError(err).Error("Async backup was not completed")
 	}
 
-	r.eventRecorder.EndingEvent(du, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s stopped", du.Name))
+	r.eventRecorder.EndingEvent(du, false, datapath.EventReasonStopped, "Data path for %s stopped", du.Name)
 
 	return result, err
 }
@@ -285,7 +293,7 @@ func (r *BackupMicroService) OnDataUploadFailed(ctx context.Context, namespace s
 	log := r.logger.WithField("dataupload", duName)
 	log.WithError(err).Error("Async backup data path failed")
 
-	r.eventRecorder.Event(r.dataUpload, false, datapath.EventReasonFailed, fmt.Sprintf("Data path for data upload %s failed, error %v", r.dataUploadName, err))
+	r.eventRecorder.Event(r.dataUpload, false, datapath.EventReasonFailed, "Data path for data upload %s failed, error %v", r.dataUploadName, err)
 	r.resultSignal <- dataPathResult{
 		err: errors.Wrapf(err, "Data path for data upload %s failed", r.dataUploadName),
 	}
@@ -295,7 +303,7 @@ func (r *BackupMicroService) OnDataUploadCancelled(ctx context.Context, namespac
 	log := r.logger.WithField("dataupload", duName)
 	log.Warn("Async backup data path canceled")
 
-	r.eventRecorder.Event(r.dataUpload, false, datapath.EventReasonCancelled, fmt.Sprintf("Data path for data upload %s canceled", duName))
+	r.eventRecorder.Event(r.dataUpload, false, datapath.EventReasonCancelled, "Data path for data upload %s canceled", duName)
 	r.resultSignal <- dataPathResult{
 		err: errors.New(datapath.ErrCancelled),
 	}
@@ -316,9 +324,9 @@ func (r *BackupMicroService) OnDataUploadProgress(ctx context.Context, namespace
 }
 
 func (r *BackupMicroService) closeDataPath(ctx context.Context, duName string) {
-	fsBackup := r.dataPathMgr.GetAsyncBR(duName)
-	if fsBackup != nil {
-		fsBackup.Close(ctx)
+	asyncBR := r.dataPathMgr.GetAsyncBR(duName)
+	if asyncBR != nil {
+		asyncBR.Close(ctx)
 	}
 
 	r.dataPathMgr.RemoveAsyncBR(duName)
@@ -327,13 +335,13 @@ func (r *BackupMicroService) closeDataPath(ctx context.Context, duName string) {
 func (r *BackupMicroService) cancelDataUpload(du *velerov2alpha1api.DataUpload) {
 	r.logger.WithField("DataUpload", du.Name).Info("Data upload is being canceled")
 
-	r.eventRecorder.Event(du, false, datapath.EventReasonCancelling, fmt.Sprintf("Canceling for data upload %s", du.Name))
+	r.eventRecorder.Event(du, false, datapath.EventReasonCancelling, "Canceling for data upload %s", du.Name)
 
-	fsBackup := r.dataPathMgr.GetAsyncBR(du.Name)
-	if fsBackup == nil {
+	asyncBR := r.dataPathMgr.GetAsyncBR(du.Name)
+	if asyncBR == nil {
 		r.OnDataUploadCancelled(r.ctx, du.GetNamespace(), du.GetName())
-		r.eventRecorder.EndingEvent(du, false, datapath.EventReasonStopped, fmt.Sprintf("Data path for %s exited without start", du.Name))
+		r.eventRecorder.EndingEvent(du, false, datapath.EventReasonStopped, "Data path for %s exited without start", du.Name)
 	} else {
-		fsBackup.Cancel()
+		asyncBR.Cancel()
 	}
 }
