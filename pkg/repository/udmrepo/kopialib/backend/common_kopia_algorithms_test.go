@@ -22,11 +22,10 @@ import (
 	"github.com/kopia/kopia/repo"
 	"github.com/kopia/kopia/repo/encryption"
 	"github.com/kopia/kopia/repo/format"
-	"github.com/kopia/kopia/repo/hashing"
 	"github.com/kopia/kopia/repo/splitter"
 	"github.com/stretchr/testify/assert"
 
-	"github.com/vmware-tanzu/velero/pkg/repository/udmrepo"
+	"github.com/velero-io/velero/pkg/repository/udmrepo"
 )
 
 func TestSetupNewRepoAlgorithms(t *testing.T) {
@@ -62,7 +61,7 @@ func TestSetupNewRepoAlgorithms(t *testing.T) {
 			flags: map[string]string{},
 			expected: repo.NewRepositoryOptions{
 				BlockFormat: format.ContentFormat{
-					Hash:       hashing.DefaultAlgorithm,
+					Hash:       defaultHashingAlgorithm,
 					Encryption: "CHACHA20-POLY1305-HMAC-SHA256",
 				},
 				ObjectFormat: format.ObjectFormat{
@@ -76,7 +75,7 @@ func TestSetupNewRepoAlgorithms(t *testing.T) {
 			flags:   map[string]string{},
 			expected: repo.NewRepositoryOptions{
 				BlockFormat: format.ContentFormat{
-					Hash:       hashing.DefaultAlgorithm,
+					Hash:       defaultHashingAlgorithm,
 					Encryption: encryption.DefaultAlgorithm,
 				},
 				ObjectFormat: format.ObjectFormat{
@@ -104,7 +103,7 @@ func TestSetupNewRepoAlgorithms(t *testing.T) {
 			flags:   map[string]string{},
 			expected: repo.NewRepositoryOptions{
 				BlockFormat: format.ContentFormat{
-					Hash:       hashing.DefaultAlgorithm,
+					Hash:       defaultHashingAlgorithm,
 					Encryption: encryption.DefaultAlgorithm,
 				},
 				ObjectFormat: format.ObjectFormat{

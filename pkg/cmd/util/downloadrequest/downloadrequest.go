@@ -19,8 +19,10 @@ package downloadrequest
 import (
 	"compress/gzip"
 	"context"
+	"crypto/md5" //nolint:gosec // G501: Hash is required by S3 SSE-C
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,30 +34,21 @@ import (
 	"github.com/google/uuid"
 	kbclient "sigs.k8s.io/controller-runtime/pkg/client"
 
-	veleroV1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	"github.com/vmware-tanzu/velero/pkg/builder"
+	veleroV1api "github.com/velero-io/velero/pkg/apis/velero/v1"
+	"github.com/velero-io/velero/pkg/builder"
 )
 
 // ErrNotFound is exported for external packages to check for when a file is
 // not found
 var ErrNotFound = errors.New("file not found")
 var ErrDownloadRequestDownloadURLTimeout = errors.New("download request download url timeout, check velero server logs for errors. backup storage location may not be available")
+var unzipLimit int64 = 1024 * 1024 * 1024 // 1GB limit
 
-func Stream(
-	ctx context.Context,
-	kbClient kbclient.Client,
-	namespace, name string,
-	kind veleroV1api.DownloadTargetKind,
-	w io.Writer,
-	timeout time.Duration,
-	insecureSkipTLSVerify bool,
-	caCertFile string,
-) error {
-	return StreamWithBSLCACert(ctx, kbClient, namespace, name, kind, w, timeout, insecureSkipTLSVerify, caCertFile, "")
-}
+// ErrDownloadRequestFailed is returned when the server refused the request and gave no
+// reason. The controller sets a message in every path that fails today, so this is a
+// fallback rather than the usual case.
+var ErrDownloadRequestFailed = errors.New("download request failed, check velero server logs for errors")
 
-// StreamWithBSLCACert is like Stream but accepts an additional bslCACert parameter
-// that contains the cacert from the BackupStorageLocation config
 func StreamWithBSLCACert(
 	ctx context.Context,
 	kbClient kbclient.Client,
@@ -66,6 +59,7 @@ func StreamWithBSLCACert(
 	insecureSkipTLSVerify bool,
 	caCertFile string,
 	bslCACert string,
+	encryptionKey string,
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -75,7 +69,7 @@ func StreamWithBSLCACert(
 		return err
 	}
 
-	if err := download(ctx, downloadURL, kind, w, insecureSkipTLSVerify, caCertFile, bslCACert); err != nil {
+	if err := download(ctx, downloadURL, kind, w, insecureSkipTLSVerify, caCertFile, bslCACert, encryptionKey); err != nil {
 		return err
 	}
 
@@ -114,6 +108,16 @@ func getDownloadURL(
 			if updated.Status.DownloadURL != "" {
 				return updated.Status.DownloadURL, nil
 			}
+
+			// Failed is terminal. Waiting for a URL that will never be signed would end in
+			// ErrDownloadRequestDownloadURLTimeout, which blames the storage location for
+			// something the status already explains.
+			if updated.Status.Phase == veleroV1api.DownloadRequestPhaseFailed {
+				if updated.Status.Message != "" {
+					return "", errors.New(updated.Status.Message)
+				}
+				return "", ErrDownloadRequestFailed
+			}
 		}
 	}
 }
@@ -126,6 +130,7 @@ func download(
 	insecureSkipTLSVerify bool,
 	caCertFile string,
 	caCertByteString string,
+	encryptionKey string,
 ) error {
 	var caPool *x509.CertPool
 	var err error
@@ -178,6 +183,13 @@ func download(
 		return err
 	}
 
+	if encryptionKey != "" {
+		httpReq.Header.Set("x-amz-server-side-encryption-customer-algorithm", "AES256")
+		httpReq.Header.Set("x-amz-server-side-encryption-customer-key", base64.StdEncoding.EncodeToString([]byte(encryptionKey)))
+		hash := md5.Sum([]byte(encryptionKey)) //nolint:gosec // G401: Hash is required by S3 SSE-C
+		httpReq.Header.Set("x-amz-server-side-encryption-customer-key-md5", base64.StdEncoding.EncodeToString(hash[:]))
+	}
+
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		if urlErr, ok := err.(*url.Error); ok {
@@ -202,17 +214,35 @@ func download(
 		return errors.Errorf("request failed: %v", string(body))
 	}
 
-	reader := resp.Body
+	var r io.Reader = resp.Body
+	var gzipReader *gzip.Reader
 	if kind != veleroV1api.DownloadTargetKindBackupContents {
 		// need to decompress logs
-		gzipReader, err := gzip.NewReader(resp.Body)
+		var err error
+		gzipReader, err = gzip.NewReader(resp.Body)
 		if err != nil {
 			return err
 		}
 		defer gzipReader.Close()
-		reader = gzipReader
+
+		r = io.LimitReader(gzipReader, unzipLimit)
 	}
 
-	_, err = io.Copy(w, reader)
-	return err
+	_, err = io.Copy(w, r)
+	if err != nil {
+		return err
+	}
+
+	if gzipReader != nil {
+		var buf [1]byte
+		n, err := gzipReader.Read(buf[:])
+		if n > 0 || err == nil {
+			return errors.Errorf("decompressed data exceeds the limit")
+		}
+		if err != io.EOF {
+			return err
+		}
+	}
+
+	return nil
 }

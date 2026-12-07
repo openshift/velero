@@ -5,11 +5,11 @@ ARG TARGETARCH
 
 ENV GOPATH=$APP_ROOT
 
-COPY . $APP_ROOT/src/github.com/vmware-tanzu/velero
+COPY . $APP_ROOT/src/github.com/velero-io/velero
 
-WORKDIR $APP_ROOT/src/github.com/vmware-tanzu/velero
+WORKDIR $APP_ROOT/src/github.com/velero-io/velero
 
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -mod=mod -ldflags '-extldflags "-static"' -o $APP_ROOT/src/velero-restore-helper github.com/vmware-tanzu/velero/cmd/velero-restore-helper
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -mod=mod -ldflags '-extldflags "-static"' -o $APP_ROOT/src/velero-restore-helper github.com/velero-io/velero/cmd/velero-restore-helper
 
 FROM registry.access.redhat.com/ubi9-minimal
 RUN microdnf -y update && microdnf clean all
