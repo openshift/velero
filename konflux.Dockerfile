@@ -34,13 +34,13 @@ USER 65534:65534
 #######################################################################
 
 FROM registry.redhat.io/ubi9/ubi:latest
-# OADP-9169: reinstall tzdata so /usr/share/zoneinfo is present in the final
-# image; the TZ env var is silently ignored otherwise. Keep the reinstall in
-# the same RUN as the package installs -- a standalone install line is
-# silently dropped by ART's Dockerfile processing during Konflux builds
-# (see ART-21639 / OADP-8442). The test fails the build loudly rather than
-# shipping an image with a missing zoneinfo database.
-RUN dnf -y install less nmap-ncat openssl && dnf -y reinstall tzdata && dnf clean all && test -f /usr/share/zoneinfo/America/New_York
+# OADP-9169: Force a fresh tzdata install so /usr/share/zoneinfo is populated.
+# The base image has tzdata in its RPM database but may lack the actual files.
+# `rpm -e` removes the stale RPM entry (local op, works in hermetic builds),
+# then `dnf install tzdata` goes through ART's lockfile path so the package is
+# pre-fetched. `reinstall` cannot work: ART's lockfile parser does not handle
+# it, and the 9.8/9.9 NVRA mismatch blocks it even if it did.
+RUN rpm -e --nodeps tzdata 2>/dev/null || true && dnf -y install less nmap-ncat openssl tzdata && dnf clean all && test -f /usr/share/zoneinfo/America/New_York
 COPY --from=builder /workspace/bin/velero velero
 COPY --from=builder /workspace/bin/velero-restore-helper velero-restore-helper
 COPY --from=builder /workspace/bin/velero-helper velero-helper
