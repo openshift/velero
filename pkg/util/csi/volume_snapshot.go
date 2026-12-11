@@ -72,8 +72,8 @@ func WaitVolumeSnapshotReady(
 			if err != nil {
 				return false, errors.Wrapf(
 					err,
-					"%s", fmt.Sprintf("error to get VolumeSnapshot %s/%s",
-						volumeSnapshotNS, volumeSnapshot),
+					"error to get VolumeSnapshot %s/%s",
+					volumeSnapshotNS, volumeSnapshot,
 				)
 			}
 
@@ -176,7 +176,7 @@ func EnsureDeleteVS(ctx context.Context, snapshotClient snapshotter.SnapshotV1In
 				return true, nil
 			}
 
-			return false, errors.Wrapf(err, "%s", fmt.Sprintf("error to get VolumeSnapshot %s", vsName))
+			return false, errors.Wrapf(err, "error to get VolumeSnapshot %s", vsName)
 		}
 
 		return false, nil
@@ -228,7 +228,7 @@ func EnsureDeleteVSC(ctx context.Context, snapshotClient snapshotter.SnapshotV1I
 				return true, nil
 			}
 
-			return false, errors.Wrapf(err, "%s", fmt.Sprintf("error to get VolumeSnapshotContent %s", vscName))
+			return false, errors.Wrapf(err, "error to get VolumeSnapshotContent %s", vscName)
 		}
 
 		return false, nil
@@ -622,7 +622,7 @@ func recreateVolumeSnapshotContent(
 				}
 				return false, errors.Wrapf(
 					err,
-					"%s", fmt.Sprintf("failed to get VolumeSnapshotContent %s", vsc.Name),
+					"failed to get VolumeSnapshotContent %s", vsc.Name,
 				)
 			}
 			return false, nil
