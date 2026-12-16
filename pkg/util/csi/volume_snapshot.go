@@ -540,7 +540,6 @@ func SetVolumeSnapshotContentDeletionPolicy(
 // CleanupVolumeSnapshot deletes the VolumeSnapshot and the associated VolumeSnapshotContent.  It will make sure the
 // physical snapshot is also deleted.
 func CleanupVolumeSnapshot(
-	ctx context.Context,
 	volSnap *snapshotv1api.VolumeSnapshot,
 	crClient crclient.Client,
 	log logrus.FieldLogger,
@@ -548,7 +547,7 @@ func CleanupVolumeSnapshot(
 	log.Infof("Deleting Volumesnapshot %s/%s", volSnap.Namespace, volSnap.Name)
 	vs := new(snapshotv1api.VolumeSnapshot)
 	err := crClient.Get(
-		ctx,
+		context.TODO(),
 		crclient.ObjectKey{Name: volSnap.Name, Namespace: volSnap.Namespace},
 		vs,
 	)
@@ -588,13 +587,12 @@ func CleanupVolumeSnapshot(
 }
 
 func DeleteReadyVolumeSnapshot(
-	ctx context.Context,
 	vs snapshotv1api.VolumeSnapshot,
 	client crclient.Client,
 	logger logrus.FieldLogger,
 ) {
 	current := new(snapshotv1api.VolumeSnapshot)
-	if err := client.Get(ctx, crclient.ObjectKeyFromObject(&vs), current); err != nil {
+	if err := client.Get(context.TODO(), crclient.ObjectKeyFromObject(&vs), current); err != nil {
 		if !apierrors.IsNotFound(err) {
 			logger.WithError(err).Warnf("Failed to get VolumeSnapshot %s/%s; skipping cleanup", vs.Namespace, vs.Name)
 		}
@@ -720,44 +718,20 @@ func WaitUntilVSCHandleIsReady(
 		// The short interval for the first ten seconds is due to the fact that
 		// Microsoft VSS backups have a hard-coded unfreeze call after 10 seconds,
 		// so we need to minimize waiting time during the first 10 seconds.
+		// First poll with a short interval and timeout.
 		interval = 1 * time.Second
-		pollTimeout := 10 * time.Second
-
-		// Create context with extended timeout for rate limiter waits.
-		// This prevents "rate: Wait(n=1) would exceed context deadline" errors
-		// when the client rate limiter needs to wait for tokens during high API load.
-		ctx, cancel := context.WithTimeout(context.Background(), pollTimeout+30*time.Second)
-		defer cancel()
-
-		// Track polling start time to enforce the 10-second limit
-		startTime := time.Now()
-		timeoutExceeded := false
-
-		// Wrap pollFunc to enforce time-based timeout while allowing extended context for rate limiter
-		wrappedPollFunc := func(ctx context.Context) (bool, error) {
-			// Check if we've exceeded the 10-second polling timeout
-			if time.Since(startTime) > pollTimeout {
-				if !timeoutExceeded {
-					timeoutExceeded = true
-					log.Debugf("Polling timeout exceeded after %v, stopping early frequent polling", time.Since(startTime))
-				}
-				return false, wait.ErrorInterrupted(errors.New("early frequent polling timeout exceeded"))
-			}
-			// Call the original pollFunc
-			return pollFunc(ctx)
-		}
-
-		err = wait.PollUntilContextCancel(
-			ctx,
+		timeout := 10 * time.Second
+		err = wait.PollUntilContextTimeout(
+			context.Background(),
 			interval,
+			timeout,
 			true,
-			wrappedPollFunc,
+			pollFunc,
 		)
 
 		if err == nil {
 			return vsc, nil
 		}
-		// Treat interrupted waits as expected (continue to fallback polling)
 		if !wait.Interrupted(err) {
 			return nil, err
 		}
