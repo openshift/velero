@@ -190,4 +190,4 @@ require (
 	sigs.k8s.io/structured-merge-diff/v4 v4.4.1 // indirect
 )
 
-replace github.com/kopia/kopia => github.com/migtools/kopia v0.0.0-20261208190530-7d05b94d812f
+replace github.com/kopia/kopia => github.com/migtools/kopia v0.0.0-20261216075058-2daf5dc75808
