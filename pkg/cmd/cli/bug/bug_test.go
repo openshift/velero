@@ -53,7 +53,7 @@ func TestRenderToString(t *testing.T) {
 
 	// Verify template includes updated repository URLs
 	require.Contains(t, rendered, "https://github.com/velero-io/velero/issues")
-	require.NotContains(t, rendered, "https://github.com/velero-io/velero/issues")
+	require.NotContains(t, rendered, "https://github.com/vmware-tanzu/velero/issues")
 	require.Contains(t, rendered, "v1.30.0")
 }
 
