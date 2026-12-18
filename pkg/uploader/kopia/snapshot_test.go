@@ -18,6 +18,7 @@ package kopia
 
 import (
 	"context"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -36,9 +37,9 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
-	repomocks "github.com/vmware-tanzu/velero/pkg/repository/mocks"
-	"github.com/vmware-tanzu/velero/pkg/uploader"
-	uploadermocks "github.com/vmware-tanzu/velero/pkg/uploader/mocks"
+	repomocks "github.com/velero-io/velero/pkg/repository/mocks"
+	"github.com/velero-io/velero/pkg/uploader"
+	uploadermocks "github.com/velero-io/velero/pkg/uploader/mocks"
 )
 
 type snapshotMockes struct {
@@ -200,7 +201,7 @@ func TestSnapshotSource(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := injectSnapshotFuncs()
 			MockFuncs(s, tc.args)
-			_, _, err = SnapshotSource(ctx, s.repoWriterMock, s.uploderMock, sourceInfo, rootDir, false, "/", nil, tc.uploaderCfg, log, "TestSnapshotSource")
+			_, _, _, err = SnapshotSource(ctx, s.repoWriterMock, s.uploderMock, sourceInfo, rootDir, false, "/", nil, tc.uploaderCfg, &fakeProgressUpdater{}, log, "TestSnapshotSource")
 			if tc.notError {
 				assert.NoError(t, err)
 			} else {
@@ -212,6 +213,7 @@ func TestSnapshotSource(t *testing.T) {
 
 func TestReportSnapshotStatus(t *testing.T) {
 	testCases := []struct {
+		fallback         bool
 		shouldError      bool
 		expectedResult   string
 		expectedSize     int64
@@ -219,6 +221,7 @@ func TestReportSnapshotStatus(t *testing.T) {
 		expectedErrors   []string
 	}{
 		{
+			fallback:       false,
 			shouldError:    false,
 			expectedResult: "sample-manifest-id",
 			expectedSize:   1024,
@@ -227,6 +230,7 @@ func TestReportSnapshotStatus(t *testing.T) {
 			},
 		},
 		{
+			fallback:       true,
 			shouldError:    true,
 			expectedResult: "sample-manifest-id",
 			expectedSize:   1024,
@@ -253,7 +257,7 @@ func TestReportSnapshotStatus(t *testing.T) {
 			},
 		}
 
-		result, size, err := reportSnapshotStatus(manifest, policy.BuildTree(nil, getDefaultPolicy()))
+		result, size, fallback, err := reportSnapshotStatus(manifest, policy.BuildTree(nil, getDefaultPolicy()), tc.fallback)
 
 		switch {
 		case tc.shouldError && err == nil:
@@ -273,6 +277,10 @@ func TestReportSnapshotStatus(t *testing.T) {
 
 		if size != tc.expectedSize {
 			t.Errorf("unexpected size: got %v, want %v", size, tc.expectedSize)
+		}
+
+		if fallback != tc.fallback {
+			t.Errorf("unexpected fallback: got %v, want %v", fallback, tc.fallback)
 		}
 	}
 }
@@ -648,9 +656,9 @@ func TestBackup(t *testing.T) {
 			var snapshotInfo *uploader.SnapshotInfo
 			var err error
 			if tc.isEmptyUploader {
-				snapshotInfo, isSnapshotEmpty, err = Backup(t.Context(), nil, s.repoWriterMock, tc.sourcePath, "", tc.forceFull, tc.parentSnapshot, tc.volMode, map[string]string{}, tc.tags, &logrus.Logger{})
+				snapshotInfo, isSnapshotEmpty, err = Backup(t.Context(), nil, s.repoWriterMock, tc.sourcePath, "", tc.forceFull, tc.parentSnapshot, tc.volMode, map[string]string{}, tc.tags, &fakeProgressUpdater{}, &logrus.Logger{})
 			} else {
-				snapshotInfo, isSnapshotEmpty, err = Backup(t.Context(), s.uploderMock, s.repoWriterMock, tc.sourcePath, "", tc.forceFull, tc.parentSnapshot, tc.volMode, map[string]string{}, tc.tags, &logrus.Logger{})
+				snapshotInfo, isSnapshotEmpty, err = Backup(t.Context(), s.uploderMock, s.repoWriterMock, tc.sourcePath, "", tc.forceFull, tc.parentSnapshot, tc.volMode, map[string]string{}, tc.tags, &fakeProgressUpdater{}, &logrus.Logger{})
 			}
 			// Check if the returned error matches the expected error
 			if tc.expectedError != nil {
@@ -681,6 +689,7 @@ func TestRestore(t *testing.T) {
 		expectedCount       int32
 		expectedError       error
 		volMode             uploader.PersistentVolumeMode
+		incremental         bool
 	}
 
 	// Define test cases
@@ -689,12 +698,12 @@ func TestRestore(t *testing.T) {
 			name:                "manifest is not a snapshot",
 			invalidManifestType: true,
 			dest:                "/path/to/destination",
-			expectedError:       errors.New("Unable to load snapshot"),
+			expectedError:       errors.New("unable to load snapshot"),
 		},
 		{
 			name:          "Failed to get filesystem entry",
 			snapshotID:    "snapshot-123",
-			expectedError: errors.New("Unable to get filesystem entry"),
+			expectedError: errors.New("unable to get filesystem entry"),
 		},
 		{
 			name: "Failed to restore with filesystem entry",
@@ -702,10 +711,10 @@ func TestRestore(t *testing.T) {
 				return snapshotfs.EntryFromDirEntry(rep, &snapshot.DirEntry{Type: snapshot.EntryTypeFile}), nil
 			},
 			restoreEntryFunc: func(ctx context.Context, rep repo.Repository, output restore.Output, rootEntry fs.Entry, options restore.Options) (restore.Stats, error) {
-				return restore.Stats{}, errors.New("Unable to get filesystem entry")
+				return restore.Stats{}, errors.New("unable to get filesystem entry")
 			},
 			snapshotID:    "snapshot-123",
-			expectedError: errors.New("Unable to get filesystem entry"),
+			expectedError: errors.New("unable to get filesystem entry"),
 		},
 		{
 			name: "Expect successful",
@@ -818,7 +827,7 @@ func TestRestore(t *testing.T) {
 			repoWriterMock.On("OpenObject", mock.Anything, mock.Anything).Return(em, nil)
 
 			progress := new(Progress)
-			bytesRestored, fileCount, err := Restore(t.Context(), repoWriterMock, progress, tc.snapshotID, tc.dest, tc.volMode, map[string]string{}, logrus.New(), nil)
+			bytesRestored, fileCount, fallback, err := Restore(t.Context(), repoWriterMock, progress, tc.snapshotID, tc.dest, tc.incremental, tc.volMode, map[string]string{}, logrus.New(), nil)
 
 			// Check if the returned error matches the expected error
 			if tc.expectedError != nil {
@@ -832,6 +841,105 @@ func TestRestore(t *testing.T) {
 
 			// Check the number of files restored
 			assert.Equal(t, tc.expectedCount, fileCount)
+			assert.False(t, fallback)
+		})
+	}
+}
+
+func TestFileUploadConcurrency(t *testing.T) {
+	previous := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	originalSetPolicy := setPolicyFunc
+	t.Cleanup(func() { setPolicyFunc = originalSetPolicy })
+	for _, tc := range []struct {
+		name    string
+		config  map[string]string
+		want    int
+		invalid bool
+	}{
+		{name: "nil config", want: 2},
+		{name: "empty config", config: map[string]string{}, want: 2},
+		{name: "unrelated option", config: map[string]string{"ParallelBlocksUpload": "9"}, want: 2},
+		{name: "zero", config: map[string]string{"ParallelFilesUpload": "0"}, want: 2},
+		{name: "negative", config: map[string]string{"ParallelFilesUpload": "-1"}, want: 2},
+		{name: "explicit one", config: map[string]string{"ParallelFilesUpload": "1"}, want: 1},
+		{name: "explicit above GOMAXPROCS", config: map[string]string{"ParallelFilesUpload": "9"}, want: 9},
+		{name: "invalid", config: map[string]string{"ParallelFilesUpload": "bad"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			stop := errors.New("stop before persisting policy")
+			setPolicyFunc = func(ctx context.Context, rep repo.RepositoryWriter, source snapshot.SourceInfo, pol *policy.Policy) error {
+				called = true
+				assert.Equal(t, tc.want, pol.UploadPolicy.MaxParallelFileReads.OrDefault(0))
+				return stop
+			}
+			_, err := setupPolicy(t.Context(), nil, snapshot.SourceInfo{}, tc.config)
+			if tc.invalid {
+				require.ErrorContains(t, err, "failed to get uploader config")
+				require.False(t, called)
+			} else {
+				require.ErrorIs(t, err, stop)
+				require.True(t, called)
+			}
+		})
+	}
+}
+
+func TestFileRestoreConcurrency(t *testing.T) {
+	// Deliberately differ from NumCPU so the previous default fails this test.
+	defaultParallel := 2
+	if runtime.NumCPU() == defaultParallel {
+		defaultParallel = 1
+	}
+	previous := runtime.GOMAXPROCS(defaultParallel)
+	originalFilesystemEntry, originalRestoreEntry := filesystemEntryFunc, restoreEntryFunc
+	t.Cleanup(func() {
+		runtime.GOMAXPROCS(previous)
+		filesystemEntryFunc, restoreEntryFunc = originalFilesystemEntry, originalRestoreEntry
+	})
+
+	for _, tc := range []struct {
+		name    string
+		config  map[string]string
+		want    int
+		invalid bool
+	}{
+		{name: "nil config", want: defaultParallel},
+		{name: "empty config", config: map[string]string{}, want: defaultParallel},
+		{name: "unrelated option", config: map[string]string{"WriteSparseFiles": "true"}, want: defaultParallel},
+		{name: "zero", config: map[string]string{"ParallelFilesDownload": "0"}, want: defaultParallel},
+		{name: "negative", config: map[string]string{"ParallelFilesDownload": "-1"}, want: defaultParallel},
+		{name: "explicit one", config: map[string]string{"ParallelFilesDownload": "1"}, want: 1},
+		{name: "explicit above GOMAXPROCS", config: map[string]string{"ParallelFilesDownload": "9"}, want: 9},
+		{name: "invalid", config: map[string]string{"ParallelFilesDownload": "bad"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := &repomocks.RepositoryWriter{}
+			rep.On("GetManifest", mock.Anything, mock.Anything, mock.Anything).Return(&manifest.EntryMetadata{
+				ID:     "test",
+				Labels: map[string]string{manifest.TypeLabelKey: snapshot.ManifestType},
+			}, nil).Once()
+			t.Cleanup(func() { rep.AssertExpectations(t) })
+			filesystemEntryFunc = func(ctx context.Context, rep repo.Repository, rootID string, consistentAttributes bool) (fs.Entry, error) {
+				return virtualfs.NewStaticDirectory("root", nil), nil
+			}
+			called := false
+			stop := errors.New("stop before restoring data")
+			restoreEntryFunc = func(ctx context.Context, rep repo.Repository, output restore.Output, rootEntry fs.Entry, options restore.Options) (restore.Stats, error) {
+				called = true
+				assert.Equal(t, tc.want, options.Parallel)
+				return restore.Stats{}, stop
+			}
+			_, _, _, err := Restore(t.Context(), rep, new(Progress), "test", t.TempDir(), false,
+				uploader.PersistentVolumeFilesystem, tc.config, logrus.New(), nil)
+			if tc.invalid {
+				require.ErrorContains(t, err, "failed to get parallel restore uploader config")
+				require.False(t, called)
+			} else {
+				require.ErrorIs(t, err, stop)
+				require.True(t, called)
+			}
 		})
 	}
 }
