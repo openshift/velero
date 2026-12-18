@@ -4,7 +4,7 @@
 This is the OpenShift fork of [Velero](https://velero.io), an open-source tool for backing up, restoring, and migrating Kubernetes cluster resources and persistent volumes. This fork is maintained on the `oadp-dev` branch with OpenShift-specific patches and UBI-based container images for the OADP (OpenShift API for Data Protection) operator.
 
 - **Primary Language**: Go
-- **Module**: `github.com/vmware-tanzu/velero`
+- **Module**: `github.com/velero-io/velero`
 - **Default Branch**: `oadp-dev`
 
 ## Build Instructions

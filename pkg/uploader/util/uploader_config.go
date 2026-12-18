@@ -21,18 +21,21 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	velerov1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
+	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 const (
-	ParallelFilesUpload = "ParallelFilesUpload"
-	WriteSparseFiles    = "WriteSparseFiles"
-	RestoreConcurrency  = "ParallelFilesDownload"
+	ParallelFilesUpload  = "ParallelFilesUpload"
+	ParallelBlocksUpload = "ParallelBlocksUpload"
+	WriteSparseFiles     = "WriteSparseFiles"
+	RestoreConcurrency   = "ParallelFilesDownload"
+	DeleteExtraFiles     = "DeleteExtraFiles"
 )
 
 func StoreBackupConfig(config *velerov1api.UploaderConfigForBackup) map[string]string {
 	data := make(map[string]string)
 	data[ParallelFilesUpload] = strconv.Itoa(config.ParallelFilesUpload)
+	data[ParallelBlocksUpload] = strconv.Itoa(config.ParallelBlocksUpload)
 	return data
 }
 
@@ -47,6 +50,13 @@ func StoreRestoreConfig(config *velerov1api.UploaderConfigForRestore) map[string
 	if config.ParallelFilesDownload > 0 {
 		data[RestoreConcurrency] = strconv.Itoa(config.ParallelFilesDownload)
 	}
+
+	if config.DeleteExtraFiles != nil {
+		data[DeleteExtraFiles] = strconv.FormatBool(*config.DeleteExtraFiles)
+	} else {
+		data[DeleteExtraFiles] = strconv.FormatBool(false)
+	}
+
 	return data
 }
 
@@ -58,6 +68,18 @@ func GetParallelFilesUpload(uploaderCfg map[string]string) (int, error) {
 			return 0, errors.Wrap(err, "failed to parse ParallelFilesUpload config")
 		}
 		return parallelFilesUploadInt, nil
+	}
+	return 0, nil
+}
+
+func GetParallelBlocksUpload(uploaderCfg map[string]string) (int, error) {
+	parallelBlocksUpload, ok := uploaderCfg[ParallelBlocksUpload]
+	if ok {
+		parallelBlocksUploadInt, err := strconv.Atoi(parallelBlocksUpload)
+		if err != nil {
+			return 0, errors.Wrap(err, "failed to parse parallelBlocksUpload config")
+		}
+		return parallelBlocksUploadInt, nil
 	}
 	return 0, nil
 }
@@ -84,4 +106,16 @@ func GetRestoreConcurrency(uploaderCfg map[string]string) (int, error) {
 		return restoreConcurrencyInt, nil
 	}
 	return 0, nil
+}
+
+func GetDeleteExtraFiles(uploaderCfg map[string]string) (bool, error) {
+	deleteExtraFiles, ok := uploaderCfg[DeleteExtraFiles]
+	if ok {
+		deleteExtraFilesBool, err := strconv.ParseBool(deleteExtraFiles)
+		if err != nil {
+			return false, errors.Wrap(err, "failed to parse DeleteExtraFiles config")
+		}
+		return deleteExtraFilesBool, nil
+	}
+	return false, nil
 }
