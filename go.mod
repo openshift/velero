@@ -1,8 +1,7 @@
 module github.com/velero-io/velero
 
-go 1.27.0
+go 1.27
 
-toolchain go1.27.4
 
 require (
 	cloud.google.com/go/storage v1.62.3
@@ -43,7 +42,6 @@ require (
 	github.com/spf13/pflag v1.0.10
 	github.com/stretchr/testify v1.12.1
 	github.com/vmware-tanzu/crash-diagnostics v0.4.3
-	github.com/vmware-tanzu/velero/pkg/apis v0.0.0
 	go.uber.org/zap v1.28.0
 	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/mod v0.41.0
@@ -222,6 +220,5 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.0 // indirect
 )
 
-replace github.com/kopia/kopia => github.com/migtools/kopia v0.0.0-20260716165548-81dddf4e925a
+replace github.com/kopia/kopia => github.com/migtools/kopia oadp-1.7
 
-replace github.com/vmware-tanzu/velero/pkg/apis => ./pkg/apis

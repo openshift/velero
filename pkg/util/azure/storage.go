@@ -33,7 +33,7 @@ import (
 
 const (
 	// the keys of Azure BSL config:
-	// https://github.com/vmware-tanzu/velero-plugin-for-microsoft-azure/blob/main/backupstoragelocation.md
+	// https://github.com/velero-io/velero-plugin-for-microsoft-azure/blob/main/backupstoragelocation.md
 	BSLConfigResourceGroup               = "resourceGroup"
 	BSLConfigStorageAccount              = "storageAccount"
 	BSLConfigStorageAccountAccessKeyName = "storageAccountKeyEnvVar"
