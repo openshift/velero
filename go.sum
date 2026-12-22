@@ -316,8 +316,8 @@ github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWE
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
 github.com/mfridman/tparse v0.18.0 h1:wh6dzOKaIwkUGyKgOntDW4liXSo37qg5AXbIhkMV3vE=
 github.com/mfridman/tparse v0.18.0/go.mod h1:gEvqZTuCgEhPbYk/2lS3Kcxg1GmTxxU7kTC8DvP0i/A=
-github.com/migtools/kopia v0.0.0-20261211154955-edc0f1c343b1 h1:ZBJSiYApwurn0DQcrwbTG/eiZzp/IW3Pjtgm2gvQ6nA=
-github.com/migtools/kopia v0.0.0-20261211154955-edc0f1c343b1/go.mod h1:QGnAxud7xI68p+5b4+V6S2jVcbKC27jd+M2f0VsHWJI=
+github.com/migtools/kopia v0.0.0-20261222080905-3617826146f6 h1:TFxpZr0MaDf1iK5KzMssgwobUPjjtJspaJqAKJC288Y=
+github.com/migtools/kopia v0.0.0-20261222080905-3617826146f6/go.mod h1:Kfs3RQHUXJNb8UXS/qiAUHP/KfvThPooNfh6bwZ1kAU=
 github.com/minio/crc64nvme v1.1.0 h1:e/tAguZ+4cw32D+IO/8GSf5UVr9y+3eJcxZI2WOO/7Q=
 github.com/minio/crc64nvme v1.1.0/go.mod h1:eVfm2fAzLlxMdUGc0EEBGSMmPwmXD5XiNRpnu9J3bvg=
 github.com/minio/md5-simd v1.1.2 h1:Gdi1DZK69+ZVMoNHRXJyNcxrMA4dSxoYHZSQbirFg34=
